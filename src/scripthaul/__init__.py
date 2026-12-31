@@ -16,12 +16,17 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 DEFAULT_BASE_URL = "https://api.scripthaul.com"
 RETRY_STATUSES = {429, 502, 503}
 TERMINAL_JOB_STATUSES = {"completed", "failed", "cancelled"}
+# Requests that ask YouTube once for one paid answer: search, and since 0.3.0
+# the video and channel lookups. A failed one still has a cost upstream, so it
+# is repeated at most once whatever the caller allows for other requests.
+RETRIED_ONCE = re.compile(
+    r"/v1/(?:search|video/details|channels/(?:info|videos|playlists|posts|sections))$")
 # Polls are bounded separately from retries: a 202 Retry-After is the server's
 # pacing hint, never a reason to give up.
 MAX_POLL_DELAY = 30.0
 # Fallback for a source checkout that was never installed; the test suite pins
 # it to pyproject.toml so the two cannot drift.
-_FALLBACK_VERSION = "0.2.0"
+_FALLBACK_VERSION = "0.3.0"
 
 
 def _detect_version():
@@ -232,6 +237,13 @@ def _query(values):
     return urlencode(clean)
 
 
+def _comma_list(value):
+    # Comma-separated parameters (include, features) are taken as a list too.
+    if value is None or isinstance(value, str):
+        return value
+    return ",".join(value) or None
+
+
 def _paused_error(job):
     reason = job.data.get("pause_reason")
     details = {"pause_reason": reason, "credits": job.data.get("credits"), "job": job.data}
@@ -361,6 +373,30 @@ class Channels:
                                code="invalid_latest_scope")
         return self._client._request("GET", "/v1/channels/latest?" + _query({
             "channel": channel, "playlist": playlist,
+        }))
+
+    # The five below read the channel's page: 1 credit for each answer.
+    def info(self, channel):
+        return self._page("info", channel)
+
+    def videos(self, channel, *, tab=None, sort=None, continuation=None):
+        return self._page("videos", channel, tab=tab, sort=sort, continuation=continuation)
+
+    def playlists(self, channel, *, continuation=None):
+        return self._page("playlists", channel, continuation=continuation)
+
+    def posts(self, channel, *, continuation=None):
+        return self._page("posts", channel, continuation=continuation)
+
+    def sections(self, channel, *, tab=None, continuation=None):
+        return self._page("sections", channel, tab=tab, continuation=continuation)
+
+    def _page(self, name, channel, **params):
+        if not channel:
+            raise InvalidInput("channels.%s() requires a channel." % name,
+                               code="missing_channel_input")
+        return self._client._request("GET", "/v1/channels/%s?" % name + _query({
+            "channel": channel, **params,
         }))
 
 
@@ -507,11 +543,9 @@ class ScriptHaul:
         while True:
             # Without a replay key, an interrupted POST may already have
             # committed. A later 202-to-GET poll keeps the ordinary retry cap.
-            # Discovery search failures still spend proxy bytes, so their
-            # automatic retry is capped at one even with a higher global cap.
             retry_limit = (0 if request_method == "POST" and not _has_idempotency_key(headers)
                            else min(self.max_retries, 1) if request_method == "GET"
-                           and urlparse(url).path.endswith("/v1/search")
+                           and RETRIED_ONCE.search(urlparse(url).path)
                            else self.max_retries)
             response = None
             payload = None
@@ -601,11 +635,23 @@ class ScriptHaul:
         query = _query({"url": input, **allowed})
         return self._request("GET", "/v1/videos?" + query)
 
-    def search(self, query, *, type=None, channel=None, continuation=None):
+    def video_details(self, video_id, *, include=None):
+        """One video from YouTube, 1 credit. include: "captions", "related" or both."""
+        if not video_id:
+            raise InvalidInput("video_details() requires a video id or address.",
+                               code="missing_video_id")
+        return self._request("GET", "/v1/video/details?" + _query({
+            "video_id": video_id, "include": _comma_list(include),
+        }))
+
+    def search(self, query, *, type=None, channel=None, sort=None, upload_date=None,
+               duration=None, features=None, continuation=None):
         if not query:
             raise InvalidInput("search() requires a query.", code="missing_search_query")
         return self._request("GET", "/v1/search?" + _query({
-            "q": query, "type": type, "channel": channel, "continuation": continuation,
+            "q": query, "type": type, "channel": channel, "sort": sort,
+            "upload_date": upload_date, "duration": duration,
+            "features": _comma_list(features), "continuation": continuation,
         }))
 
 

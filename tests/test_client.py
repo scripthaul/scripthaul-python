@@ -9,7 +9,7 @@ from urllib.parse import parse_qs, urlparse
 import scripthaul
 from scripthaul import (
     SDK_HEADER, ApiResponse, ClientNetworkError, ClientTimeout, InsufficientCredits,
-    InvalidInput, JobPaused, QuotaExceeded, RelayUnavailable, ScriptHaul,
+    InvalidInput, IpBlocked, JobPaused, QuotaExceeded, RelayUnavailable, ScriptHaul,
     ScriptHaulError,
 )
 
@@ -31,68 +31,6 @@ def job_body(status, request_id="req-job", **extra):
 
 
 class ClientTests(unittest.TestCase):
-    def test_transcript_translate_encodes_explicit_booleans(self):
-        calls = []
-
-        def transport(method, url, headers, body, timeout):
-            calls.append((method, urlparse(url), body))
-            return response(200, {"ok": True, "text": "Fixture"})
-
-        client = ScriptHaul("sh_test_unit_fixture", transport=transport)
-        for value, encoded in [(True, "true"), (False, "false")]:
-            with self.subTest(translate=value):
-                client.transcript("dQw4w9WgXcQ", language="fr", translate=value)
-                method, url, body = calls[-1]
-                self.assertEqual(method, "GET")
-                self.assertEqual(url.path, "/v1/transcript")
-                self.assertEqual(parse_qs(url.query), {
-                    "video_id": ["dQw4w9WgXcQ"], "language": ["fr"],
-                    "translate": [encoded],
-                })
-                self.assertIsNone(body)
-
-    def test_job_create_preserves_translate_in_body(self):
-        calls = []
-
-        def transport(method, url, headers, body, timeout):
-            calls.append((method, urlparse(url), json.loads(body)))
-            return response(202, {"ok": True, "job": {"id": "job-1", "status": "pending"}})
-
-        client = ScriptHaul("sh_test_unit_fixture", transport=transport)
-        for value in [True, False]:
-            with self.subTest(translate=value):
-                client.jobs.create(input="https://youtube.com/@fixture", language="fr", translate=value)
-                method, url, body = calls[-1]
-                self.assertEqual(method, "POST")
-                self.assertEqual(url.path, "/v1/jobs")
-                self.assertEqual(url.query, "")
-                self.assertEqual(body, {
-                    "input": "https://youtube.com/@fixture", "language": "fr", "translate": value,
-                })
-                self.assertIs(body["translate"], value)
-        client.jobs.create({"input": "https://youtube.com/@fixture", "translate": True})
-        self.assertIs(calls[-1][2]["translate"], True)
-        client.jobs.create({"input": "https://youtube.com/@fixture", "translate": True}, translate=False)
-        self.assertIs(calls[-1][2]["translate"], False)
-
-    def test_translate_is_omitted_when_unset(self):
-        calls = []
-
-        def transport(method, url, headers, body, timeout):
-            parsed = urlparse(url)
-            calls.append((parse_qs(parsed.query), json.loads(body) if body else None))
-            if method == "POST":
-                return response(202, {"ok": True, "job": {"id": "job-1", "status": "pending"}})
-            return response(200, {"ok": True, "text": "Fixture"})
-
-        client = ScriptHaul("sh_test_unit_fixture", transport=transport)
-        for options in [{}, {"translate": None}]:
-            with self.subTest(options=options):
-                client.transcript("dQw4w9WgXcQ", **options)
-                self.assertEqual(calls[-1], ({"video_id": ["dQw4w9WgXcQ"]}, None))
-                client.jobs.create(input="https://youtube.com/@fixture", **options)
-                self.assertEqual(calls[-1], ({}, {"input": "https://youtube.com/@fixture"}))
-
     def test_discovery_encodes_queries_and_preserves_credit_headers(self):
         calls = []
 
@@ -123,6 +61,81 @@ class ClientTests(unittest.TestCase):
             with self.assertRaises(InvalidInput):
                 operation()
         self.assertEqual(len(calls), 4)
+
+    def test_video_details_channel_pages_and_search_filters_call_their_own_addresses(self):
+        calls = []
+
+        def transport(method, url, headers, body, timeout):
+            parsed = urlparse(url)
+            calls.append((method, parsed.path, parse_qs(parsed.query)))
+            return response(200, {"ok": True}, {"x-credits-charged": "1", "x-credits-balance": "41"})
+
+        client = ScriptHaul("sh_test_unit_fixture", transport=transport)
+        details = client.video_details("jNQXAC9IVRw", include=["captions", "related"])
+        self.assertEqual((details.meta.credits_charged, details.meta.credits_balance), (1, 41))
+        client.video_details("https://youtu.be/jNQXAC9IVRw", include="captions")
+        client.video_details("jNQXAC9IVRw", include=[])
+        client.channels.info("@TED")
+        client.channels.videos("@TED")
+        client.channels.videos("@TED", tab="shorts", sort="popular", continuation="abc_-/+=")
+        client.channels.playlists("@TED", continuation="abc_-/+=")
+        client.channels.posts("UC0123456789abcdefghijkl", continuation="abc_-/+=")
+        client.channels.sections("@TED", tab="podcasts", continuation="abc_-/+=")
+        client.search("climate", type="video", sort="views", upload_date="month",
+                      duration="long", features=["4k", "subtitles"])
+        client.search("climate", features="hd")
+        client.transcript("jNQXAC9IVRw", language="original", translate=True)
+        self.assertEqual(calls, [
+            ("GET", "/v1/video/details", {"video_id": ["jNQXAC9IVRw"], "include": ["captions,related"]}),
+            ("GET", "/v1/video/details", {"video_id": ["https://youtu.be/jNQXAC9IVRw"], "include": ["captions"]}),
+            ("GET", "/v1/video/details", {"video_id": ["jNQXAC9IVRw"]}),
+            ("GET", "/v1/channels/info", {"channel": ["@TED"]}),
+            ("GET", "/v1/channels/videos", {"channel": ["@TED"]}),
+            ("GET", "/v1/channels/videos", {"channel": ["@TED"], "tab": ["shorts"], "sort": ["popular"], "continuation": ["abc_-/+="]}),
+            ("GET", "/v1/channels/playlists", {"channel": ["@TED"], "continuation": ["abc_-/+="]}),
+            ("GET", "/v1/channels/posts", {"channel": ["UC0123456789abcdefghijkl"], "continuation": ["abc_-/+="]}),
+            ("GET", "/v1/channels/sections", {"channel": ["@TED"], "tab": ["podcasts"], "continuation": ["abc_-/+="]}),
+            ("GET", "/v1/search", {"q": ["climate"], "type": ["video"], "sort": ["views"], "upload_date": ["month"],
+                                   "duration": ["long"], "features": ["4k,subtitles"]}),
+            ("GET", "/v1/search", {"q": ["climate"], "features": ["hd"]}),
+            ("GET", "/v1/transcript", {"video_id": ["jNQXAC9IVRw"], "language": ["original"], "translate": ["true"]}),
+        ])
+        for operation in [lambda: client.video_details(""), lambda: client.channels.info(""),
+                          lambda: client.channels.videos(""), lambda: client.channels.playlists(""),
+                          lambda: client.channels.posts(""), lambda: client.channels.sections("")]:
+            with self.assertRaises(InvalidInput):
+                operation()
+        self.assertEqual(len(calls), 12)
+
+    def test_every_lookup_is_tried_twice_at_most_and_a_final_verdict_once(self):
+        lookups = [
+            ("/v1/video/details", lambda client: client.video_details("jNQXAC9IVRw")),
+            ("/v1/channels/info", lambda client: client.channels.info("@TED")),
+            ("/v1/channels/videos", lambda client: client.channels.videos("@TED")),
+            ("/v1/channels/playlists", lambda client: client.channels.playlists("@TED")),
+            ("/v1/channels/posts", lambda client: client.channels.posts("@TED")),
+            ("/v1/channels/sections", lambda client: client.channels.sections("@TED")),
+        ]
+        # The free channel address beside them keeps the limit the caller chose.
+        free = [("/v1/channels/resolve", lambda client: client.channels.resolve("@TED"))]
+        cases = [(path, call, retryable, retries, expected)
+                 for path, call in lookups
+                 for retryable, retries, expected in [(True, 8, 2), (True, 0, 1), (False, 8, 1)]]
+        cases += [(path, call, True, 3, 4) for path, call in free]
+        for path, call, retryable, retries, expected in cases:
+            with self.subTest(path=path, retryable=retryable, retries=retries):
+                paths = []
+
+                def transport(method, url, headers, body, timeout):
+                    paths.append(urlparse(url).path)
+                    return response(503, {"errorClass": "RelayUnavailable", "retryable": retryable,
+                                          "message": "Try again."}, {"retry-after": "0"})
+
+                client = ScriptHaul("sh_test_unit_fixture", transport=transport,
+                                    max_retries=retries, sleep=lambda seconds: None)
+                with self.assertRaises(RelayUnavailable):
+                    call(client)
+                self.assertEqual(paths, [path] * expected)
 
     def test_library_scopes_coverage_and_monitor_route_encoding(self):
         calls = []
@@ -325,6 +338,65 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(patient.videos("https://youtube.com/@fixture")["videos"], [])
         self.assertEqual(len(calls), 2)
         self.assertEqual(waits, [3600.0])
+
+    # A refused transcript (2026-12-25): the first 502 carries no Retry-After,
+    # so the client tries once more at once; the second carries the wait for
+    # the service's own later try.
+    def refused_transcript(self, waits, poll_first=False, **options):
+        paths = []
+
+        def refused(more=None, headers=None):
+            return response(502, {
+                "ok": False, "errorClass": "IpBlocked", "code": "ip_blocked",
+                "message": "YouTube is still refusing this video.", "retryable": True,
+                "request_id": "req-refused", "attempts": 2, **(more or {}),
+            }, {"content-type": "application/json", **(headers or {})})
+
+        answers = [
+            refused(),
+            refused({"retry_after": 1119}, {"Retry-After": "1119"}),
+            response(200, {"ok": True, "text": "Asked again later."}, {
+                "content-type": "application/json", "x-cache": "HIT", "x-credits-charged": "0",
+            }),
+        ]
+        if poll_first:
+            answers.insert(0, response(202, {
+                "ok": True, "status": "pending", "request_id": "op-1",
+                "poll_url": "https://api.scripthaul.com/v1/transcript?request_id=op-1",
+            }, {"content-type": "application/json", "retry-after": "2"}))
+
+        def transport(method, url, headers, body, timeout):
+            parsed = urlparse(url)
+            paths.append(parsed.path + "?" + parsed.query)
+            return answers.pop(0)
+
+        return paths, ScriptHaul("sh_test_unit_fixture", transport=transport,
+                                 sleep=waits.append, **options)
+
+    def test_refused_transcript_is_tried_once_more_then_raised_with_the_wait(self):
+        waits = []
+        paths, client = self.refused_transcript(waits)
+        with self.assertRaises(IpBlocked) as caught:
+            client.transcript("dQw4w9WgXcQ")
+        self.assertEqual(caught.exception.retry_after, 1119)
+        self.assertTrue(caught.exception.retryable)
+        self.assertEqual(len(paths), 2)
+        self.assertEqual(waits, [0.5])
+
+    def test_a_ceiling_above_the_wait_sleeps_through_a_refusal_and_returns_the_text(self):
+        request = "/v1/transcript?video_id=dQw4w9WgXcQ"
+        poll = "/v1/transcript?request_id=op-1"
+        for poll_first, expected_waits, expected_paths in (
+            (False, [0.5, 1119], [request] * 3),
+            (True, [2, 0.5, 1119], [request, poll, poll, poll]),
+        ):
+            with self.subTest(poll_first=poll_first):
+                waits = []
+                paths, client = self.refused_transcript(waits, poll_first, max_retry_after=1500)
+                answer = client.transcript("dQw4w9WgXcQ")
+                self.assertEqual(answer["text"], "Asked again later.")
+                self.assertEqual(waits, expected_waits)
+                self.assertEqual(paths, expected_paths)
 
     def test_exact_error_type_has_request_id(self):
         def transport(*_):

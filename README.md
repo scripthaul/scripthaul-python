@@ -18,13 +18,16 @@ videos = client.videos("https://www.youtube.com/@example")
 job = client.jobs.create(input="https://www.youtube.com/@example").wait()
 ```
 
-## Transcripts
+## Transcripts and languages
 
-`client.transcript(video_id, **options)` accepts `translate` (default `False`). Set `language="es", translate=True` to receive the requested language when YouTube declines to translate the captions, if it can be delivered. A transcript delivered this way costs 300 credits per started 10,000 characters of transcript (at most 1,500), on top of the delivery credit; nothing extra is charged when it cannot be delivered. Without `translate`, nothing changes.
+```python
+in_spoken_language = client.transcript("jNQXAC9IVRw", language="original")
+print(in_spoken_language["language"]["delivered"])  # the language spoken in the video
+```
 
-## Jobs
+`language` is `en` when you leave it out. `original` (or `und`) asks for the captions in the language spoken in each video; the answer then shows `und` as the requested language and the real one as the delivered language. It works in `client.jobs.create()` and `client.monitors.create()` too.
 
-`client.jobs.create()` accepts `translate` (default `False`) alongside `input`, `language`, `fallback`, and `webhook_url`. Set `translate=True` to ask for the job's language on videos whose captions YouTube declines to translate. A transcript delivered this way costs 300 credits per started 10,000 characters of transcript (at most 1,500), on top of the delivery credit; nothing extra is charged when it cannot be delivered. These translations are charged per video when delivered, never reserved. Opted-in jobs carry `translate: true` and a `translation_credits` total; their video rows carry `translation_credits`. Without `translate`, nothing changes.
+`translate=True`, on a transcript or a job, asks for the requested language when YouTube declines to translate the captions. A job created with it shows what its translations cost in `translation_credits`. A transcript delivered this way costs 300 credits per started 10,000 characters of transcript (at most 1,500), on top of the delivery credit; nothing extra is charged when it cannot be delivered. Transcripts longer than 50,000 characters are not covered: they arrive in the original language.
 
 ## Discovery
 
@@ -41,7 +44,38 @@ latest = client.channels.latest(channel=channel["channel_id"])
 playlist_latest = client.channels.latest(playlist=channel["uploads_playlist_id"])
 ```
 
-`type` accepts `video` (default), `channel`, or `playlist`. Keep continuation strings unchanged and repeat the same query, type, and channel. Resolve a handle first and pass its `channel_id` to latest uploads so that reading the feed needs no Data API call. `examples/discovery.py` requests two search pages, one credit per delivered page.
+`type` accepts `video` (default), `short`, `channel`, `playlist`, or `movie`. Without `channel` you can also sort and filter:
+
+```python
+popular = client.search("climate science", sort="views", upload_date="month",
+                        duration="long", features=["subtitles", "hd"])
+```
+
+`sort="views"` is YouTube's popularity order, close to but not strictly by views; for a strict order, sort the results by `view_count` yourself.
+
+Keep continuation strings unchanged and repeat the same query, type, and channel; `sort` and the filters may be left out on the next pages. Resolve a handle first and pass its `channel_id` to latest uploads so that reading the feed needs no Data API call. `examples/discovery.py` requests two search pages, one credit per delivered page.
+
+## Video details and channel pages
+
+These calls read a video or a channel's page from YouTube. Each answer costs one credit, an empty list included, and a failed call costs zero. The same call within five minutes is free. A free key gets 100 of them per UTC day and a paid key 20,000.
+
+```python
+video = client.video_details("jNQXAC9IVRw", include=["captions", "related"])["video"]
+print(video["view_count"], video["like_count"], video["chapters"])
+
+profile = client.channels.info("@TED")
+most_viewed = client.channels.videos("@TED", tab="videos", sort="popular")
+if most_viewed["has_more"]:
+    # The continuation knows its tab and its order.
+    client.channels.videos("@TED", continuation=most_viewed["continuation"])
+playlists = client.channels.playlists("@TED")
+posts = client.channels.posts("@TED")
+home = client.channels.sections("@TED", tab="home")
+```
+
+`tab` is `videos`, `shorts` or `live` for `channels.videos()`, and `home`, `podcasts` or `releases` for `channels.sections()`. `sort` is `latest`, `popular` or `oldest`. Pass a `continuation` whole and unchanged, to the same method and with the same channel; anything else raises `InvalidInput` with `code="invalid_continuation"`. An upcoming stream has its start in `scheduled_at`, in UTC. A field is `None` when YouTube does not say. `available: False` means the channel has no such tab.
+
+To list every video of a channel, use `client.videos("https://www.youtube.com/@TED")`. It returns up to 500 videos at a time for zero credits.
 
 ## Library and monitors
 
@@ -79,7 +113,7 @@ Failures the server never saw use client-only classes whose `error_class` is `No
 
 POST requests are retried only when they carry a valid `Idempotency-Key`; an unkeyed POST gets one transport attempt even if the connection fails or the response is retryable. Both `jobs.create()` and `monitors.create()` supply stable keys. `job.cancel()` has no key and is not automatically retried.
 
-Retryable requests use `max_retries` (default three) for network failures, 502, 503, and retryable 429 responses. YouTube and channel search (`GET /v1/search`) share a stricter total limit of **at most one retry**, even when `max_retries` is higher, because each failed attempt can spend proxy bytes. `max_retries=0` disables that retry too. The query and continuation stay unchanged. Other GETs, including library search, retain the configured limit. A response whose envelope says `retryable: false` (every daily cap, and the per-key rpm guard) is raised immediately with `retry_after` preserved; so is one whose `Retry-After` exceeds `max_retry_after` (default 30 s). Transcript 202 responses are polled along the API's `poll_url` (same origin only) up to `max_polls` times.
+Retryable requests use `max_retries` (default three) for network failures, 502, 503, and retryable 429 responses. YouTube and channel search, video details and the channel page calls have a stricter limit of **at most one retry** in all, even when `max_retries` is higher. `max_retries=0` disables that retry too. The request stays unchanged. Other GETs, including library search, retain the configured limit. A response whose envelope says `retryable: false` (every daily cap, and the per-key rpm guard) is raised immediately with `retry_after` preserved; so is one whose `Retry-After` exceeds `max_retry_after` (default 30 s). Transcript 202 responses are polled along the API's `poll_url` (same origin only) up to `max_polls` times.
 
 `job.wait()` polls until the job is `completed`, `failed`, or `cancelled`. A `paused` job stops the wait: `InsufficientCredits` (`code="job_paused_insufficient_credits"`, with `pause_reason`, `credits`, and `job` in `details`) when the account must buy credits, otherwise `JobPaused`. Pass `wait_through_pauses=True` (per call or on the client) to keep polling instead. `job.cancel()` releases the unsettled reservation.
 
